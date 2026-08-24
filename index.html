@@ -1,8 +1,21 @@
 <!DOCTYPE html>
 <!-- ============================================
      DOKITA — App Patient
-     VERSION : V4.94
+     VERSION : V4.95
      DATE    : 2026-08
+     CHANGELOG V4.95 : REPRISE DE CONSULTATION EN COURS (nouveau, distinct de reouvriConsultation
+              qui gère les consultations déjà ENVOYÉES). sauvegarderBrouillon() sauvegarde
+              silencieusement le fil complet (patient+bot) à chaque message du patient, dans le
+              même localStorage que l historique (statut 'brouillon', un seul à la fois, pas
+              de doublon). effacerBrouillon() nettoie une fois la consultation réellement
+              envoyée. renderHistorique() fusionne le brouillon local avec l historique serveur
+              (chargerHistoriqueNotion ne connaît que le serveur, jamais le brouillon local).
+              reprendreDraft() recharge le fil EXACT via addMsg() (réutilise le nettoyage des
+              tags red flags/options déjà existant, pas de duplication de logique) — le bot
+              étant stateless côté serveur, lui renvoyer le fil complet suffit à une reprise
+              transparente. supprimerDraft() permet d abandonner un brouillon. Testé (Node) :
+              pas de doublon de brouillon, fil correctement conservé à la reprise, nettoyage
+              correct à l envoi final.
      CHANGELOG V4.94 : BRIQUE 2 étape 3.4b-0 — persistance du contexte red flags dans la
               consultation (champ red_flags au payload, nécessite migration + save.js V4.12).
      CHANGELOG V4.93 : BRIQUE 2 (garde-fou red flags) étape 3.4a — message d'orientation patient.
@@ -2577,6 +2590,8 @@ function addMsg(role,text){
   var t=new Date();
   var ti=t.getHours().toString().padStart(2,'0')+':'+t.getMinutes().toString().padStart(2,'0');
   msgs.push({role:role,text:text,time:ti});
+  // BRIQUE reprise (V4.95) : sauvegarde silencieuse du brouillon à chaque message du patient
+  if(role==='user'){try{sauvegarderBrouillon();}catch(e){}}
   var d=document.createElement('div');
   d.className='msg '+role;
 
@@ -3181,7 +3196,7 @@ async function envoyerDossier(email,nomMed,medId){
     });
     saveOk=resp.status>=200&&resp.status<300;
     dbg('Save status='+resp.status);
-    if(saveOk)sauvegarderSession(resume);
+    if(saveOk){sauvegarderSession(resume);effacerBrouillon();}
   }catch(e){dbg('Save erreur: '+e.message);}
   if(!saveOk){
     var btnDos2=document.getElementById('btnDossier');
@@ -5295,6 +5310,42 @@ async function confirmerRecuperationProfil(){
 }
 function getHistoKey(){var p=PROFILS[SEL];return 'histo_'+(p.patientId||SEL+'_'+(p.prenom||'')+'_'+(p.nom||''));}
 
+// BRIQUE reprise (V4.95) : sauvegarde l'état d'une consultation EN COURS (avant tout envoi
+// au médecin), pour permettre au patient de la reprendre s'il quitte l'app en cours de route.
+// Réutilise la même structure/clé que sauvegarderSession() (statut différent : 'brouillon').
+// Un seul brouillon par profil à la fois : on REMPLACE le précédent, on n'empile pas.
+function sauvegarderBrouillon(){
+  if(!CURRENT||CURRENT._eph||CURRENT._reprise)return; // pas de brouillon pour éphémère/reprise
+  if(!msgs.length)return;
+  var key=getHistoKey();
+  var sessions=[];
+  try{var s=localStorage.getItem(key);if(s)sessions=JSON.parse(s);}catch(e){}
+  // Retirer un éventuel brouillon précédent (on ne garde qu'un seul brouillon actif)
+  sessions=sessions.filter(function(s){return s.statut!=='brouillon';});
+  var symp=msgs.filter(function(m){return m.role==='user';}).slice(0,3).map(function(m){return m.text;}).join(', ').slice(0,120);
+  sessions.unshift({
+    date:new Date().toLocaleDateString('fr-FR',{day:'2-digit',month:'long',year:'numeric',hour:'2-digit',minute:'2-digit'}),
+    symptomes:symp,
+    diagnostic:'',
+    messages:msgs.slice(0,30),
+    cid:CID||null,
+    statut:'brouillon'
+  });
+  if(sessions.length>20)sessions=sessions.slice(0,20);
+  try{localStorage.setItem(key,JSON.stringify(sessions));}catch(e){}
+}
+
+// Retire le brouillon actif (appelé une fois la consultation réellement envoyée au médecin,
+// pour ne pas laisser un brouillon fantôme visible dans l'historique après envoi réussi).
+function effacerBrouillon(){
+  if(!CURRENT)return;
+  var key=getHistoKey();
+  var sessions=[];
+  try{var s=localStorage.getItem(key);if(s)sessions=JSON.parse(s);}catch(e){}
+  sessions=sessions.filter(function(s){return s.statut!=='brouillon';});
+  try{localStorage.setItem(key,JSON.stringify(sessions));}catch(e){}
+}
+
 function sauvegarderSession(resume){
   dbg('sauvegarder: eph='+!!(CURRENT&&CURRENT._eph)+' reprise='+!!(CURRENT&&CURRENT._reprise)+' msgs='+msgs.length);
   if(!CURRENT||CURRENT._eph||!msgs.length)return;
@@ -5323,6 +5374,19 @@ async function renderHistorique(){
   var el=document.getElementById('histoList');
   el.innerHTML='<div style="text-align:center;padding:40px;color:var(--text3);">⏳ Chargement...</div>';
   var sessions=await chargerHistoriqueNotion();
+  // BRIQUE reprise (V4.95) : fusionner le brouillon local (consultation en cours, non
+  // envoyée) en tête de liste — chargerHistoriqueNotion() ne connaît que le SERVEUR
+  // (consultations déjà envoyées), le brouillon vit uniquement en localStorage.
+  var brouillons=[];
+  try{
+    var key=getHistoKey();
+    var raw=localStorage.getItem(key);
+    if(raw){
+      var local=JSON.parse(raw);
+      brouillons=local.filter(function(s){return s.statut==='brouillon';});
+    }
+  }catch(e){}
+  sessions=brouillons.concat(sessions);
   HISTO_CACHE=sessions;
   if(!sessions.length){
     el.innerHTML='<div class="detail-empty">📋 Aucune consultation enregistrée.<br>Vos sessions apparaîtront ici après envoi d\'un dossier.</div>';
@@ -5330,8 +5394,11 @@ async function renderHistorique(){
   }
   var h='';
   h+=sessions.map(function(s,i){
+    var brouillon=s.statut==='brouillon';
     var traite=s.statut==='valide'||s.statut==='valide_override'||s.statut==='cloture'||s.statut==='traite';var enAttenteExamen=s.statut==='en_attente_examen';
-    var statutBadge=traite
+    var statutBadge=brouillon
+      ?'<span style="background:rgba(74,158,255,.1);border:1px solid rgba(74,158,255,.3);border-radius:6px;padding:2px 8px;font-size:10px;color:var(--accent2);">📝 Brouillon</span>'
+      :traite
       ?'<span style="background:rgba(0,200,150,.12);border:1px solid rgba(0,200,150,.3);border-radius:6px;padding:2px 8px;font-size:10px;color:var(--accent);">✅ Traité</span>'
       :'<span style="background:rgba(251,191,36,.1);border:1px solid rgba(251,191,36,.3);border-radius:6px;padding:2px 8px;font-size:10px;color:#fbbf24;">⏳ En attente</span>';
     var dateAff=s.date?new Date(s.date).toLocaleDateString('fr-FR',{day:'2-digit',month:'long',year:'numeric'}):'-';
@@ -5343,10 +5410,14 @@ async function renderHistorique(){
       (s.symptomes?'<div class="histo-symp">🤒 '+escHtml(s.symptomes)+'</div>':'')+
       (s.diagnostic?'<div class="histo-diag" style="margin-top:6px;font-size:12px;color:var(--text2);">'+escHtml(s.diagnostic.slice(0,120))+'...</div>':'')+
       '<div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap;align-items:center;">'+
-        '<div class="histo-badge" onclick="voirDetailConsultation('+i+')">👁 Voir</div>'+
-        '<div class="histo-badge" style="background:rgba(74,158,255,.1);border-color:rgba(74,158,255,.3);color:var(--accent2);" onclick="reouvriConsultation('+i+')">🔄 Rouvrir</div>'+
-        (traite?'<div class="histo-badge" style="background:rgba(99,102,241,.1);border-color:rgba(99,102,241,.3);color:#818cf8;" onclick="voirOrdonnanceHisto('+i+')">📋 Ordonnance</div>':'')+
-        (enAttenteExamen?'<div class="histo-badge" style="background:rgba(30,64,175,.1);border-color:rgba(30,64,175,.3);color:#1E40AF;" onclick="voirOrdoBioHisto('+i+')">🔬 Ordonnance biologique</div>':'')+
+        (brouillon
+          ?'<div class="histo-badge" style="background:rgba(74,158,255,.15);border-color:rgba(74,158,255,.4);color:var(--accent2);font-weight:700;" onclick="reprendreDraft('+i+')">▶️ Reprendre</div>'+
+           '<div class="histo-badge" style="color:var(--text3);" onclick="supprimerDraft('+i+')">🗑 Supprimer</div>'
+          :'<div class="histo-badge" onclick="voirDetailConsultation('+i+')">👁 Voir</div>'+
+           '<div class="histo-badge" style="background:rgba(74,158,255,.1);border-color:rgba(74,158,255,.3);color:var(--accent2);" onclick="reouvriConsultation('+i+')">🔄 Rouvrir</div>'+
+           (traite?'<div class="histo-badge" style="background:rgba(99,102,241,.1);border-color:rgba(99,102,241,.3);color:#818cf8;" onclick="voirOrdonnanceHisto('+i+')">📋 Ordonnance</div>':'')+
+           (enAttenteExamen?'<div class="histo-badge" style="background:rgba(30,64,175,.1);border-color:rgba(30,64,175,.3);color:#1E40AF;" onclick="voirOrdoBioHisto('+i+')">🔬 Ordonnance biologique</div>':'')
+        )+
       '</div>'+
     '</div>';
   }).join('');
@@ -8115,6 +8186,61 @@ function reouvriConsultation(i){
   }
   nav('chatScreen');
 }
+
+// BRIQUE reprise (V4.95) : reprend une consultation LAISSÉE EN COURS (jamais envoyée),
+// contrairement à reouvriConsultation() qui repart d'une NOUVELLE conversation informée
+// par le contexte d'une consultation déjà TERMINÉE. Ici on recharge le fil EXACT (msgs),
+// patient + bot, pour que le bot voie tout l'historique comme si de rien n'était (le bot
+// est stateless côté serveur — c'est le front qui lui redonne le fil complet à chaque appel).
+function reprendreDraft(i){
+  if(!PROFILS[SEL])return;
+  var s=HISTO_CACHE[i];
+  if(!s||!s.messages||!s.messages.length)return;
+  PREV_SCREEN='historiqueScreen';
+  // PAS de flag _reprise=true ici : on veut que ce soit traité comme la SUITE de la
+  // consultation en cours (sauvegarderBrouillon/sauvegarderSession doivent continuer à
+  // fonctionner normalement une fois la conversation reprise).
+  CURRENT=Object.assign({},PROFILS[SEL],{_idx:SEL,_eph:false});
+  CID=s.cid||null;
+  var messagesARejouer=s.messages.slice();
+  msgs=[];BEST_MED=null;NOTION_MEDS=[];MEDS_LOADED=false;
+  document.getElementById('msgsList').innerHTML='';
+  document.getElementById('recoBox').style.display='none';
+  document.getElementById('chatInp').value='';
+  var p=CURRENT;
+  var nom=p.prenom+(p.nom?' '+p.nom:'');
+  document.getElementById('chatPBar').style.display='flex';
+  var av=document.getElementById('chatPAv');
+  av.textContent=p.prenom.charAt(0).toUpperCase();
+  av.className='cp-av '+(p._idx>=0?AVC[p._idx%8]:'av0');
+  document.getElementById('chatPNom').textContent=nom;
+  document.getElementById('chatPInfo').textContent='Consultation en cours';
+  document.getElementById('chatSub').textContent='Consultation en cours';
+  // Rejoue le fil EXACT via addMsg() — réutilise tout le traitement existant (masquage
+  // tags red flags/options, nettoyage phrases d'explication, formatage) au lieu de le
+  // dupliquer. addMsg() re-remplit msgs au fur et à mesure (vidé juste au-dessus).
+  messagesARejouer.forEach(function(m){addMsg(m.role,m.text);});
+  var bandeau=document.createElement('div');
+  bandeau.className='msg ai';
+  bandeau.innerHTML='<div class="msg-b" style="background:rgba(74,158,255,.08);border:1px dashed var(--accent2);font-size:11px;"><em>📝 Consultation reprise — vous pouvez continuer où vous en étiez.</em></div>';
+  document.getElementById('msgsList').appendChild(bandeau);
+  document.getElementById('msgsList').scrollTop=document.getElementById('msgsList').scrollHeight;
+  nav('chatScreen');
+}
+
+// Supprime un brouillon sans le reprendre (le patient renonce à cette consultation en cours).
+function supprimerDraft(i){
+  if(!confirm('Supprimer ce brouillon de consultation ?'))return;
+  var key=getHistoKey();
+  var sessions=[];
+  try{var s=localStorage.getItem(key);if(s)sessions=JSON.parse(s);}catch(e){}
+  sessions=sessions.filter(function(s){return s.statut!=='brouillon';});
+  try{localStorage.setItem(key,JSON.stringify(sessions));}catch(e){}
+  renderHistorique();
+  toast('🗑 Brouillon supprimé');
+}
+
+
 
 // ══════════════════════════════
 // CONFIG NOTION
