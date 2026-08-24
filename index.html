@@ -1,8 +1,31 @@
 <!DOCTYPE html>
 <!-- ============================================
      DOKITA — App Patient
-     VERSION : V4.95
+     VERSION : V4.97
      DATE    : 2026-08
+     CHANGELOG V4.97 : EXPIRATION DU BROUILLON À 7 JOURS — le disclaimer (V4.96) promettait
+              une disponibilité de 7 jours, mais rien ne l implémentait (seule limite existante :
+              20 sessions max, pas de limite de TEMPS). Ajout d un timestamp brut (ts) dans
+              sauvegarderBrouillon(), et filtrage + purge silencieuse dans renderHistorique()
+              pour les brouillons de plus de 7 jours. ⚠️ Périmètre STRICTEMENT limité aux entrées
+              statut==='brouillon' — l historique serveur (chargerHistoriqueNotion, consultations
+              traitées/prescriptions) et les entrées locales 'en_attente' de sauvegarderSession()
+              ne sont JAMAIS filtrés ni modifiés par ce correctif (consigne explicite GQ : ne pas
+              toucher à ce qui contient les prescriptions). Rétrocompat : un brouillon sans ts
+              (créé avant ce correctif) est traité comme expiré, sans plantage. Testé (Node) :
+              brouillon récent conservé, vieux exclu+purgé, cas limite (6j23h) conservé,
+              non-régression sur entrées en_attente (intactes après purge), rétrocompat sans ts.
+     CHANGELOG V4.96 : DISCLAIMER CONSULTATION — modal de consentement ACTIF (case à cocher
+              obligatoire, bouton désactivé tant que non cochée) affiché avant toute nouvelle
+              consultation (lancerConsult), indépendant du gate paiement (désactivé mais le
+              disclaimer s applique dès maintenant). Texte : consultation non terminée = ni
+              remboursée ni prise en compte médicalement + reprise possible depuis l historique
+              (7 jours) — répond au pense-bête initial de GQ. Affiché 1x par session navigateur
+              (sessionStorage dk_disclaimer_ok) — à ajuster si GQ préfère à chaque lancement.
+              ⚠️ PAS de persistance en base pour l instant (juste un blocage d interface, pas de
+              trace de l acceptation) — voir master pour ce qu il faudra faire le jour où GQ
+              veut activer la persistance (sur le modèle de ia_consent_version déjà existant).
+              Testé (Node) : acceptation, annulation, garde-fou anti-contournement du bouton.
      CHANGELOG V4.95 : REPRISE DE CONSULTATION EN COURS (nouveau, distinct de reouvriConsultation
               qui gère les consultations déjà ENVOYÉES). sauvegarderBrouillon() sauvegarde
               silencieusement le fil complet (patient+bot) à chaque message du patient, dans le
@@ -2283,12 +2306,72 @@ function saveProfil(){
 }
 
 // ══════════════════════════════
+// DISCLAIMER CONSULTATION (V4.96) — consentement actif requis avant de lancer une
+// consultation. Case à cocher obligatoire (pas juste un bouton "OK" cliqué sans lire).
+// ⚠️ Pas de persistance en base pour l'instant (juste un blocage d'interface) — voir
+// master pour ce qu'il faudra faire le jour où la persistance sera activée.
+// ══════════════════════════════
+function afficherDisclaimerConsultation(){
+  return new Promise(function(resolve){
+    var old=document.getElementById('disclaimerModal');if(old)old.remove();
+    var m=document.createElement('div');
+    m.id='disclaimerModal';
+    m.style.cssText='position:fixed;inset:0;background:rgba(0,0,0,.7);z-index:9999;display:flex;align-items:flex-end;justify-content:center;padding:16px;';
+    m.innerHTML=
+      '<div style="background:var(--card);border-radius:20px 20px 16px 16px;padding:24px;max-width:480px;width:100%;max-height:88vh;overflow-y:auto;box-shadow:0 -4px 40px rgba(0,0,0,.3);">'+
+        '<div style="font-size:32px;text-align:center;margin-bottom:12px;">📋</div>'+
+        '<div style="font-family:\'Syne\',sans-serif;font-size:17px;font-weight:800;color:var(--text);text-align:center;margin-bottom:12px;">Avant de continuer</div>'+
+        '<div style="font-size:13px;color:var(--text2);line-height:1.7;margin-bottom:20px;">'+
+          'Pour être prise en charge, une consultation doit être menée jusqu\'à son terme.<br><br>'+
+          'Si vous êtes interrompu(e), vous pouvez reprendre votre consultation à tout moment depuis votre historique. Votre consultation sera disponible pendant une durée de sept jours.<br><br>'+
+          'Une consultation non terminée ne sera ni remboursée, ni prise en compte médicalement.'+
+        '</div>'+
+        '<label style="display:flex;align-items:flex-start;gap:10px;margin-bottom:16px;cursor:pointer;font-size:12px;color:var(--text2);line-height:1.5;">'+
+          '<input type="checkbox" id="disclaimerCheck" onchange="document.getElementById(\'disclaimerBtn\').disabled=!this.checked;" style="margin-top:2px;flex-shrink:0;width:18px;height:18px;cursor:pointer;">'+
+          '<span>J\'ai compris et j\'accepte ces conditions</span>'+
+        '</label>'+
+        '<button id="disclaimerBtn" disabled onclick="validerDisclaimerConsultation()" style="width:100%;padding:14px;background:linear-gradient(135deg,var(--accent),var(--accent2));border:none;border-radius:12px;font-family:\'Syne\',sans-serif;font-size:14px;font-weight:700;color:#fff;cursor:pointer;margin-bottom:10px;opacity:.4;transition:opacity .2s;" onmouseenter="if(!this.disabled)this.style.opacity=1;">Continuer</button>'+
+        '<button onclick="annulerDisclaimerConsultation()" style="width:100%;padding:10px;background:none;border:none;font-size:12px;color:var(--text3);cursor:pointer;">Annuler</button>'+
+      '</div>';
+    document.body.appendChild(m);
+    // Le bouton doit visuellement refléter son état disabled/enabled (opacité)
+    var btn=document.getElementById('disclaimerBtn');
+    document.getElementById('disclaimerCheck').addEventListener('change',function(){
+      btn.style.opacity=this.checked?'1':'.4';
+    });
+    DISCLAIMER_RESOLVE=resolve;
+  });
+}
+var DISCLAIMER_RESOLVE=null;
+function validerDisclaimerConsultation(){
+  var chk=document.getElementById('disclaimerCheck');
+  if(!chk||!chk.checked)return; // garde-fou — ne devrait pas arriver (bouton disabled)
+  var m=document.getElementById('disclaimerModal');if(m)m.remove();
+  if(DISCLAIMER_RESOLVE){DISCLAIMER_RESOLVE(true);DISCLAIMER_RESOLVE=null;}
+}
+function annulerDisclaimerConsultation(){
+  var m=document.getElementById('disclaimerModal');if(m)m.remove();
+  if(DISCLAIMER_RESOLVE){DISCLAIMER_RESOLVE(false);DISCLAIMER_RESOLVE=null;}
+}
+
+// ══════════════════════════════
 // CONSULTATION
 // ══════════════════════════════
 async function lancerConsult(){
   if(SEL<0)return;
   PREV_SCREEN='profilsScreen';
   CURRENT=Object.assign({},PROFILS[SEL],{_idx:SEL,_eph:false});
+
+  // BRIQUE disclaimer (V4.96) : consentement actif requis avant TOUTE consultation
+  // (indépendant du gate paiement, actuellement désactivé — le disclaimer, lui, doit
+  // s'appliquer dès maintenant). Ne pas afficher en cas de reprise de brouillon/consultation
+  // déjà en cours (_reprise déjà géré ailleurs) — seulement au tout nouveau départ.
+  var disclaimerOk=sessionStorage.getItem('dk_disclaimer_ok')==='1';
+  if(!disclaimerOk){
+    var accepte=await afficherDisclaimerConsultation();
+    if(!accepte)return; // patient a annulé — on ne lance rien
+    sessionStorage.setItem('dk_disclaimer_ok','1');
+  }
 
   /* ── GATE PAIEMENT CONSULTATION (commenté pour tests) ──
   var paiementOk=sessionStorage.getItem('dk_paiement_ok')==='1';
@@ -5325,6 +5408,7 @@ function sauvegarderBrouillon(){
   var symp=msgs.filter(function(m){return m.role==='user';}).slice(0,3).map(function(m){return m.text;}).join(', ').slice(0,120);
   sessions.unshift({
     date:new Date().toLocaleDateString('fr-FR',{day:'2-digit',month:'long',year:'numeric',hour:'2-digit',minute:'2-digit'}),
+    ts:Date.now(), // timestamp brut (V4.97) — pour calcul fiable de l'expiration à 7 jours
     symptomes:symp,
     diagnostic:'',
     messages:msgs.slice(0,30),
@@ -5377,13 +5461,29 @@ async function renderHistorique(){
   // BRIQUE reprise (V4.95) : fusionner le brouillon local (consultation en cours, non
   // envoyée) en tête de liste — chargerHistoriqueNotion() ne connaît que le SERVEUR
   // (consultations déjà envoyées), le brouillon vit uniquement en localStorage.
+  // V4.97 : le brouillon expire après 7 JOURS (promesse faite au patient dans le disclaimer
+  // de consultation). ⚠️ Ceci ne touche QUE les entrées statut==='brouillon' — l'historique
+  // serveur (chargerHistoriqueNotion, consultations traitées/prescriptions) n'est JAMAIS
+  // filtré ni modifié ici, il reste indéfiniment comme avant.
+  var DUREE_BROUILLON_MS=7*24*60*60*1000;
   var brouillons=[];
   try{
     var key=getHistoKey();
     var raw=localStorage.getItem(key);
     if(raw){
       var local=JSON.parse(raw);
-      brouillons=local.filter(function(s){return s.statut==='brouillon';});
+      var expire=false;
+      brouillons=local.filter(function(s){
+        if(s.statut!=='brouillon')return false;
+        var age=Date.now()-(s.ts||0);
+        if(!s.ts||age>DUREE_BROUILLON_MS){expire=true;return false;} // trop vieux (ou sans ts, brouillon pré-V4.97) → exclu
+        return true;
+      });
+      // Purge silencieuse du brouillon expiré du localStorage (nettoyage, ne touche pas le reste)
+      if(expire){
+        var reste=local.filter(function(s){return s.statut!=='brouillon';}).concat(brouillons);
+        try{localStorage.setItem(key,JSON.stringify(reste));}catch(e){}
+      }
     }
   }catch(e){}
   sessions=brouillons.concat(sessions);
