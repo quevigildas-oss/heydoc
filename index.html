@@ -1,8 +1,21 @@
 <!DOCTYPE html>
 <!-- ============================================
      DOKITA — App Patient
-     VERSION : V4.97
+     VERSION : V4.98
      DATE    : 2026-08
+     CHANGELOG V4.98 : PARSING TOLÉRANT AU MARKDOWN (tags red flags) — le LLM encadre
+              parfois [RF-FILTRE]/[RF-MOTIF:...] de markdown gras ("**[RF-FILTRE]**"). Le
+              nettoyage ne retirait que le texte du tag, laissant "****" collés (rien entre
+              les deux paires une fois le tag retiré) — la conversion gras plus bas exige >=1
+              caractère entre astérisques donc ignorait "****", qui restait visible tel quel
+              à l écran (observé lors du test Gildas Quevi, motif céphalée). Correctif :
+              \*{0,2} de part et d autre du tag dans le regex de nettoyage — ne touche QUE les
+              astérisques directement collés au tag, jamais le gras légitime ailleurs dans le
+              message (testé explicitement : "**important**" survit et se convertit bien en
+              <strong>). Même correctif conceptuel que V4.44 côté index_medecin.html (bannière
+              MALADIE), appliqué ici à un contexte différent (masquage de tag, pas parsing de
+              verdict) mais même famille de bug (LLM habille nos marqueurs techniques de
+              Markdown, notre code ne l anticipait pas).
      CHANGELOG V4.97 : EXPIRATION DU BROUILLON À 7 JOURS — le disclaimer (V4.96) promettait
               une disponibilité de 7 jours, mais rien ne l implémentait (seule limite existante :
               20 sessions max, pas de limite de TEMPS). Ajout d un timestamp brut (ts) dans
@@ -2681,10 +2694,16 @@ function addMsg(role,text){
   // Détecter et extraire [OPTIONS: A | B | C]
   var optionsHtml='';
   var cleanText=text;
-  // BRIQUE 2 (V4.92) : masquer les étiquettes techniques de sécurité [RF-FILTRE] et
+  // BRIQUE 2 (V4.98) : masquer les étiquettes techniques de sécurité [RF-FILTRE] et
   // [RF-MOTIF:motif] avant tout affichage. Elles servent au back (appariement des réponses
   // red flags au RESUME) et ne doivent JAMAIS être visibles du patient — comme [OPTIONS:].
-  cleanText=cleanText.replace(/\[RF-FILTRE\]/gi,'').replace(/\[RF-MOTIF:[^\]]*\]/gi,'').trim();
+  // \*{0,2} de part et d'autre : le LLM encadre parfois le tag de markdown gras
+  // ("**[RF-FILTRE]**") — sans ce nettoyage, il reste "****" collés (rien entre les deux
+  // paires une fois le tag retiré), que la conversion gras plus bas (L2716, /\*\*(.+?)\*\*/)
+  // ignore car elle exige >=1 caractère entre les astérisques → "****" restait visible tel
+  // quel à l'écran (observé lors du test Gildas Quevi). On ne touche PAS aux ** légitimes
+  // ailleurs dans le message (uniquement ceux collés au tag lui-même).
+  cleanText=cleanText.replace(/\*{0,2}\[RF-FILTRE\]\*{0,2}/gi,'').replace(/\*{0,2}\[RF-MOTIF:[^\]]*\]\*{0,2}/gi,'').trim();
   var optMatch=text.match(/\[OPTIONS:\s*([^\]]+)\]/);
   if(optMatch&&role==='ai'){
     var options=optMatch[1].split('|').map(function(o){return o.trim();}).filter(Boolean);
