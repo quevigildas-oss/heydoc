@@ -209,19 +209,24 @@ body{font-family:Arial,sans-serif;background:var(--bg);color:var(--text);min-hei
 
 <script>
 var ADMIN_URL='/api/admin';
-var ADMIN_PWD='dokita-admin-2026'; // mot de passe local dev — remplacé par env var ADMIN_PWD sur Vercel
+// 2026-12 — sécurité : plus de mot de passe en dur ni stocké côté client.
+// Le login renvoie un JWT admin (8 h) envoyé dans x-admin-token.
+var ADMIN_TOKEN='';
 
 function fetchAdmin(url, opts){
   opts=opts||{};
-  opts.headers=Object.assign({'Content-Type':'application/json','x-admin-token':ADMIN_PWD},opts.headers||{});
-  return fetch(url, opts);
+  opts.headers=Object.assign({'Content-Type':'application/json','x-admin-token':ADMIN_TOKEN},opts.headers||{});
+  return fetch(url, opts).then(function(r){
+    if(r.status===401&&ADMIN_TOKEN){doLogout();toast('Session expirée — reconnectez-vous');}
+    return r;
+  });
 }
 var ETABLISSEMENTS=[];
 var MED_IDX=0;
 var MEDS_IDX_LIST=[];
 
 function toast(msg){var t=document.getElementById('toast');t.textContent=msg;t.style.display='block';setTimeout(function(){t.style.display='none';},2500);}
-function escHtml(s){return (s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');}
+function escHtml(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');}
 
 // ── AUTH ──
 // ── IMPORT BON DE LIVRAISON VIA CLAUDE API ──
@@ -324,15 +329,20 @@ async function checkLogin(){
   if(!pwd)return;
   // Vérification côté serveur — ADMIN_PWD est dans les env vars Vercel
   try{
-    var r=await fetch(ADMIN_URL+'?action=ping',{
-      headers:{'Content-Type':'application/json','x-admin-token':pwd}
+    var r=await fetch(ADMIN_URL+'?action=login',{
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({password:pwd})
     });
-    if(r.ok){
-      ADMIN_PWD=pwd; // stocker pour les appels suivants
+    var d=r.ok?await r.json():null;
+    if(r.ok&&d&&d.token){
+      ADMIN_TOKEN=d.token; // JWT 8 h — le mot de passe n'est pas conservé
+      document.getElementById('adminPwd').value='';
       document.getElementById('loginScreen').style.display='none';
       document.getElementById('adminApp').style.display='block';
       sessionStorage.setItem('dk_admin','1');
-      sessionStorage.setItem('dk_admin_pwd',pwd);
+      sessionStorage.setItem('dk_admin_token',d.token);
+      sessionStorage.removeItem('dk_admin_pwd');
       init();
     } else {
       var err=document.getElementById('loginErr');
@@ -345,13 +355,17 @@ async function checkLogin(){
   }
 }
 function doLogout(){
+  ADMIN_TOKEN='';
+  sessionStorage.removeItem('dk_admin_token');
+  sessionStorage.removeItem('dk_admin_pwd');
   sessionStorage.removeItem('dk_admin');
   document.getElementById('adminApp').style.display='none';
   document.getElementById('loginScreen').style.display='block';
 }
 document.getElementById('adminPwd').addEventListener('keydown',function(e){if(e.key==='Enter')checkLogin();});
-if(sessionStorage.getItem('dk_admin')==='1'){
-  ADMIN_PWD=sessionStorage.getItem('dk_admin_pwd')||ADMIN_PWD;
+sessionStorage.removeItem('dk_admin_pwd'); // nettoyage de l'ancien stockage du mot de passe
+if(sessionStorage.getItem('dk_admin')==='1'&&sessionStorage.getItem('dk_admin_token')){
+  ADMIN_TOKEN=sessionStorage.getItem('dk_admin_token');
   document.getElementById('loginScreen').style.display='none';
   document.getElementById('adminApp').style.display='block';
   window.addEventListener('DOMContentLoaded',init);
@@ -492,7 +506,7 @@ async function chargerFacturation(){
   try{
     var r=await fetchAdmin(ADMIN_URL+'?action=facturation&mois='+encodeURIComponent(mois));
     var d=await r.json();
-    if(!r.ok){out.innerHTML='<div style="color:var(--danger);font-size:13px;">❌ '+(d.error||'Erreur')+'</div>';return;}
+    if(!r.ok){out.innerHTML='<div style="color:var(--danger);font-size:13px;">❌ '+escHtml(d.error||'Erreur')+'</div>';return;}
     FACT_DATA=d;
     var html='';
     // ── Médecins ──
@@ -501,7 +515,7 @@ async function chargerFacturation(){
     else{
       html+='<div style="overflow-x:auto;"><table class="tbl"><tr><th>Médecin</th><th>Consult.</th><th>Lect. exam.</th><th>HT</th><th>TVA</th><th>TTC</th><th></th></tr>';
       d.medecins.forEach(function(m,i){
-        html+='<tr><td>'+m.nom+'</td><td>'+m.nb_consultations+'</td><td>'+m.nb_lectures_examens+'</td>'+
+        html+='<tr><td>'+escHtml(m.nom)+'</td><td>'+m.nb_consultations+'</td><td>'+m.nb_lectures_examens+'</td>'+
           '<td>'+fmtFCFA(m.redevance_ht)+'</td><td>'+fmtFCFA(m.tva)+'</td><td><b>'+fmtFCFA(m.ttc)+'</b></td>'+
           '<td><button onclick="imprimerFacture(\'medecin\','+i+')" style="padding:4px 10px;background:var(--card);border:1px solid var(--border);border-radius:6px;font-size:11px;color:var(--text2);cursor:pointer;">🖨 Facture</button></td></tr>';
       });
@@ -513,7 +527,7 @@ async function chargerFacturation(){
     else{
       html+='<div style="overflow-x:auto;"><table class="tbl"><tr><th>Pharmacie</th><th>AO livrés</th><th>Total vendu</th><th>Comm. '+ (d.pharmacies[0].commission_pct||5) +'% HT</th><th>TVA</th><th>TTC</th><th></th></tr>';
       d.pharmacies.forEach(function(p,i){
-        html+='<tr><td>'+p.pharmacie_nom+'</td><td>'+p.nb_ao+'</td><td>'+fmtFCFA(p.total_vendu_fcfa)+'</td>'+
+        html+='<tr><td>'+escHtml(p.pharmacie_nom)+'</td><td>'+p.nb_ao+'</td><td>'+fmtFCFA(p.total_vendu_fcfa)+'</td>'+
           '<td>'+fmtFCFA(p.redevance_ht)+'</td><td>'+fmtFCFA(p.tva)+'</td><td><b>'+fmtFCFA(p.ttc)+'</b></td>'+
           '<td><button onclick="imprimerFacture(\'pharmacie\','+i+')" style="padding:4px 10px;background:var(--card);border:1px solid var(--border);border-radius:6px;font-size:11px;color:var(--text2);cursor:pointer;">🖨 Facture</button></td></tr>';
       });
@@ -550,17 +564,17 @@ function imprimerFacture(type,idx){
         var ref=(type==='medecin'?a.consultation_id:a.id)||'';
         var extra=(type==='medecin'?(a.lecture_examens?' · lecture examens':''):(' · '+fmtFCFA(a.montant)));
         return '<tr><td style="border-bottom:1px solid #ddd;padding:3px 0;">'+String(a.date||'').slice(0,10)+'</td>'+
-          '<td style="border-bottom:1px solid #ddd;padding:3px 0;">'+ref+extra+'</td></tr>';
+          '<td style="border-bottom:1px solid #ddd;padding:3px 0;">'+escHtml(ref)+extra+'</td></tr>';
       }).join('')+'</table>';
   }
   var w=window.open('','_blank');
-  w.document.write('<!DOCTYPE html><html><head><meta charset="UTF-8"><title>Facture Dokita — '+(x.nom||x.pharmacie_nom)+'</title></head>'+
+  w.document.write('<!DOCTYPE html><html><head><meta charset="UTF-8"><title>Facture Dokita — '+escHtml(x.nom||x.pharmacie_nom)+'</title></head>'+
     '<body style="font-family:Arial,sans-serif;color:#111;max-width:700px;margin:30px auto;padding:0 20px;">'+
     '<div style="display:flex;justify-content:space-between;align-items:flex-start;">'+
       '<div><h1 style="font-size:20px;margin:0;color:#00785A;">DOKITA</h1><div style="font-size:11px;color:#555;">Plateforme de télémédecine — dokitrust.com</div></div>'+
       '<div style="text-align:right;font-size:11px;color:#555;">Facture — période '+FACT_DATA.mois+'<br>Émise le '+new Date().toLocaleDateString('fr-FR')+'</div>'+
     '</div>'+
-    '<div style="margin:22px 0 6px;font-size:13px;"><b>Facturé à :</b> '+(x.nom||x.pharmacie_nom)+(x.email?(' — '+x.email):'')+'</div>'+
+    '<div style="margin:22px 0 6px;font-size:13px;"><b>Facturé à :</b> '+escHtml(x.nom||x.pharmacie_nom)+(x.email?(' — '+escHtml(x.email)):'')+'</div>'+
     '<table style="width:100%;border-collapse:collapse;font-size:12px;margin-top:10px;">'+
       '<tr style="background:#f2f2f2;"><th style="text-align:left;padding:7px;">Désignation</th><th style="padding:7px;">Qté</th><th style="padding:7px;">PU HT</th><th style="padding:7px;text-align:right;">Montant HT</th></tr>'+lignes+
       '<tr><td colspan="3" style="text-align:right;padding:7px;">Total HT</td><td style="text-align:right;padding:7px;">'+fmtFCFA(x.redevance_ht)+'</td></tr>'+

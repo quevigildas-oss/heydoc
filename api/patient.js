@@ -92,23 +92,9 @@ const supabase = require('./_lib/supabase');
 const authMiddleware = require('./_middleware/auth');
 const { rbacPatient } = require('./_middleware/rbac');
 
-// Vérifie que `forId` (patient_id PAT-XX-...) est un membre famille du compte authentifié
-// (compte_parent_id === patientUuid OU email partagé) — même logique que action=consultations
-// _lib/supabase.js utilise SERVICE_ROLE_KEY (RLS inopérant) : cette vérification applicative
-// est l'UNIQUE protection contre l'accès cross-patient via ?for=
-async function estMembreFamille(forId, patientUuid) {
-  const { data: famCheck } = await supabase
-    .from('patients').select('id, patient_id, compte_parent_id, email')
-    .eq('patient_id', forId).limit(1);
-  const member = famCheck && famCheck[0];
-  if (!member) return false;
-  if (member.compte_parent_id === patientUuid) return true;
-  if (member.email) {
-    const { data: self } = await supabase.from('patients').select('email').eq('id', patientUuid).single();
-    if (self && self.email && member.email === self.email) return true;
-  }
-  return false;
-}
+// estMembreFamille : voir api/_lib/famille.js (partagé avec api/save.js)
+const { estMembreFamille } = require('./_lib/famille');
+const { genererPatientId } = require('./_lib/patientId');
 
 module.exports = async function handler(req, res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
@@ -182,8 +168,9 @@ module.exports = async function handler(req, res) {
       await supabase.from('auth_attempts').insert({ identifiant: 'ins:' + (ip || 'sans-ip'), ip });
     } catch (e) {}
 
-    if (!b.email || !b.code_acces || !b.prenom || !b.nom || !b.patient_id)
-      return res.status(400).json({ error: 'email, code_acces, prenom, nom et patient_id requis' });
+    // patient_id N'EST PLUS accepté du client (2026-12) : généré serveur, non devinable.
+    if (!b.email || !b.code_acces || !b.prenom || !b.nom)
+      return res.status(400).json({ error: 'email, code_acces, prenom et nom requis' });
     if (b.compte_parent_id)
       return res.status(400).json({ error: "compte_parent_id interdit à l'inscription" });
 
@@ -216,13 +203,13 @@ module.exports = async function handler(req, res) {
       ville: b.ville || 'Abidjan',
       groupe_sanguin: b.groupe_sanguin || null,
       langue_preferee: b.langue_preferee || null,
-      patient_id: b.patient_id,
+      patient_id: genererPatientId(b.prenom, b.nom, b.date_naissance),
       code_acces: String(b.code_acces),
       lien_familial: 'moi',
       parrain_id: parrainId,
       credit_reduction: parrainId ? 10 : 0
     };
-    const { data, error } = await supabase.from('patients').insert(safe).select('id').single();
+    const { data, error } = await supabase.from('patients').insert(safe).select('id, patient_id').single();
     if (error) return res.status(500).json({ error: error.message });
     return res.status(201).json(data);
   }
@@ -664,8 +651,43 @@ module.exports = async function handler(req, res) {
     if (req.method === 'POST' && action === 'ao') {
       // Garder le patient_id du body si c'est un membre de la famille
       // (le front envoie PROFILS[SEL].patientId qui peut être différent du JWT)
-      const bodyPatientId = req.body.patient_id || patientId;
-      const body = { ...req.body, patient_id: bodyPatientId };
+      const b = req.body || {};
+      const bodyPatientId = b.patient_id || patientId;
+      // 2026-12 — le patient_id doit être le sien ou celui d'un membre de sa famille
+      if (bodyPatientId !== patientId && !(await estMembreFamille(bodyPatientId, patientUuid)))
+        return res.status(403).json({ error: 'patient_id non autorisé' });
+      // 2026-12 — whitelist : l'insert({...req.body}) brut permettait de fixer statut,
+      // livraison_at, total_fcfa, pharmacie_nom (XSS stockée dans l'admin facturation)...
+      // Nom et numéro de la pharmacie sont relus en base depuis pharmacie_id.
+      if (!b.pharmacie_id) return res.status(400).json({ error: 'pharmacie_id requis' });
+      let pharma = null;
+      {
+        const { data: et } = await supabase.from('etablissements')
+          .select('id, nom, whatsapp, telephone').eq('id', b.pharmacie_id).eq('type', 'pharmacie').limit(1);
+        if (et && et.length) pharma = { nom: et[0].nom, tel: et[0].whatsapp || et[0].telephone || null };
+        else {
+          const { data: ph } = await supabase.from('pharmacies')
+            .select('id, nom, telephone').eq('id', b.pharmacie_id).limit(1);
+          if (ph && ph.length) pharma = { nom: ph[0].nom, tel: ph[0].telephone || null };
+        }
+      }
+      if (!pharma) return res.status(400).json({ error: 'Pharmacie inconnue' });
+      const body = {
+        ao_id: b.ao_id,
+        consultation_id: b.consultation_id,
+        patient_id: bodyPatientId,
+        pharmacie_id: b.pharmacie_id,
+        pharmacie_nom: pharma.nom,
+        pharmacie_tel: pharma.tel,
+        medicaments: b.medicaments,
+        stock_theorique: b.stock_theorique,
+        rayon_km: b.rayon_km,
+        patient_lat: b.patient_lat,
+        patient_lng: b.patient_lng,
+        date_envoi: b.date_envoi || new Date().toISOString(),
+        statut: 'en_attente'
+      };
+      Object.keys(body).forEach(k => { if (body[k] === undefined) delete body[k]; });
       const { data, error } = await supabase
         .from('appels_offres').insert(body).select('id').single();
       if (error) return res.status(500).json({ error: error.message });
@@ -674,7 +696,16 @@ module.exports = async function handler(req, res) {
 
     // POST /api/patient?action=remboursement
     if (req.method === 'POST' && action === 'remboursement') {
-      const body = { ...req.body, patient_id: patientId };
+      // 2026-12 — whitelist ; statut forcé
+      const b = req.body || {};
+      const body = {
+        consultation_ref: b.consultation_ref,
+        type_signalement: b.type_signalement,
+        raison: b.raison,
+        patient_id: patientId,
+        statut: 'en_attente'
+      };
+      Object.keys(body).forEach(k => { if (body[k] === undefined) delete body[k]; });
       const { data, error } = await supabase
         .from('remboursements').insert(body).select('id').single();
       if (error) return res.status(500).json({ error: error.message });
@@ -683,7 +714,20 @@ module.exports = async function handler(req, res) {
 
     // POST /api/patient?action=rdv
     if (req.method === 'POST' && action === 'rdv') {
-      const body = { ...req.body, patient_id: patientId, statut: 'demande' };
+      // 2026-12 — whitelist (plus de medecin_id / date_confirmee / note_praticien du body)
+      const b = req.body || {};
+      const body = {
+        patient_nom: b.patient_nom,
+        etablissement_id: b.etablissement_id,
+        etablissement_nom: b.etablissement_nom,
+        type_rdv: b.type_rdv,
+        motif: b.motif,
+        disponibilite_id: b.disponibilite_id,
+        patient_id: patientId,
+        statut: 'demande',
+        creneaux_proposes: []
+      };
+      Object.keys(body).forEach(k => { if (body[k] === undefined) delete body[k]; });
       const { data, error } = await supabase
         .from('rendez_vous').insert(body).select('id').single();
       if (error) return res.status(500).json({ error: error.message });
@@ -703,7 +747,7 @@ module.exports = async function handler(req, res) {
       // la famille d'autrui). Comportement du flux front inchangé.
       const safe = {
         prenom: b.prenom || '', nom: b.nom || '',
-        patient_id: b.patient_id || '',
+        patient_id: genererPatientId(b.prenom, b.nom, b.date_naissance), // jamais du body
         compte_parent_id: patientUuid,
         lien_familial: b.lien_familial || 'autre',
         date_naissance: b.date_naissance || null,
@@ -713,7 +757,7 @@ module.exports = async function handler(req, res) {
         sexe: b.sexe || null,
         email: self.email
       };
-      const { data, error } = await supabase.from('patients').insert(safe).select('id').single();
+      const { data, error } = await supabase.from('patients').insert(safe).select('id, patient_id').single();
       if (error) return res.status(500).json({ error: error.message });
       return res.status(201).json(data);
     }

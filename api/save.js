@@ -6,17 +6,32 @@
 // V4.10 — Fix module.exports + mapping champs OMS
 // V4.11 — Fix RLS : SUPABASE_KEY → SUPABASE_SERVICE_ROLE_KEY
 
+// V5.0 — 2026-12 : SÉCURITÉ — la clé partagée x-dokita-key (codée en dur dans le front
+//        public) est remplacée par le JWT patient. patient_id = celui du JWT ou d'un membre
+//        famille vérifié (estMembreFamille) ; medecin_id doit désigner un médecin actif.
+
+const { verifierToken } = require('./_lib/jwt');
+const { estMembreFamille } = require('./_lib/famille');
+
 const handler = async function(req, res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, x-dokita-key');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
 
   if (req.method === 'OPTIONS') return res.status(200).end();
   if (req.method !== 'POST') return res.status(405).json({ error: 'Method not allowed' });
 
-  const dokitaKey = req.headers['x-dokita-key'];
-  if (dokitaKey !== process.env.DOKITA_SECRET) {
-    return res.status(401).json({ error: 'Unauthorized' });
+  // Auth JWT patient
+  const authHeader = String(req.headers['authorization'] || '');
+  let user;
+  try {
+    if (!authHeader.startsWith('Bearer ')) throw new Error('no token');
+    user = verifierToken(authHeader.slice(7));
+  } catch (e) {
+    return res.status(401).json({ error: 'Token invalide ou expiré' });
+  }
+  if (!user || user.role !== 'patient') {
+    return res.status(403).json({ error: 'Accès réservé aux patients' });
   }
 
   const SUPABASE_URL      = process.env.SUPABASE_URL;
@@ -29,6 +44,26 @@ const handler = async function(req, res) {
 
     if (!body || !body.patient_id) {
       return res.status(400).json({ error: 'patient_id requis' });
+    }
+
+    // Le patient_id doit être celui du compte connecté ou d'un membre de sa famille
+    const patientIdJwt = user.patient_id || user.id;
+    if (body.patient_id !== patientIdJwt && !(await estMembreFamille(body.patient_id, user.id))) {
+      return res.status(403).json({ error: 'patient_id non autorisé' });
+    }
+
+    // medecin_id (médecin choisi par le patient) : doit être un médecin actif existant
+    let medecinIdValide = null;
+    if (body.medecin_id) {
+      const medRes = await fetch(
+        SUPABASE_URL + '/rest/v1/medecins?id=eq.' + encodeURIComponent(String(body.medecin_id)) + '&statut=ilike.actif&select=id&limit=1',
+        { headers: { 'apikey': SUPABASE_KEY, 'Authorization': 'Bearer ' + SUPABASE_KEY } }
+      );
+      const medRows = medRes.ok ? await medRes.json() : [];
+      if (!Array.isArray(medRows) || !medRows.length) {
+        return res.status(400).json({ error: 'medecin_id invalide' });
+      }
+      medecinIdValide = medRows[0].id;
     }
 
     const now     = new Date();
@@ -53,7 +88,7 @@ const handler = async function(req, res) {
       contre_indications:  body.contre_indications || '',
       note_historique:     body.note_historique    || '',
       sources_oms:         body.sources_oms || body.sources || '',
-      medecin_id:          body.medecin_id || null,
+      medecin_id:          medecinIdValide,
       statut:              'en_attente',
       validation_ia:       'EN_ATTENTE',
       // BRIQUE 2 (V4.12) : contexte red flags calculé par rag.js et transmis par le front.

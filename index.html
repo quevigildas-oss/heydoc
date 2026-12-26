@@ -1572,6 +1572,8 @@ function genConsultId(patientId){
 // ══════════════════════════════
 // CONFIG
 // ══════════════════════════════
+// ⚠️ DOKITA_KEY : utilisée UNIQUEMENT pour RAG_URL (heydoc-medecin, hors de ce repo).
+// Les endpoints heydoc-mu ne l'acceptent plus (JWT). À retirer quand rag.js passera en JWT.
 var DOKITA_KEY='dk-2026-prod-x9f7m';
 var API_URL='https://heydoc-mu.vercel.app/api';
 var DOKITA_ENV='dev'; // Passer à 'prod' avant go-live via Vercel env var ou ici
@@ -2264,12 +2266,14 @@ function saveProfil(){
       };
       fetchAPI(API_URL+'/patient?action=inscription',{
         method:'POST',
-        headers:{'Content-Type':'application/json','x-dokita-key':DOKITA_KEY},
+        headers:{'Content-Type':'application/json'},
         body:JSON.stringify(body)
       }).then(function(r){return r.json();}).then(async function(data){
         var row=Array.isArray(data)?data[0]:data;
         if(row&&row.id){
           PROFILS[0].supabaseId=row.id;
+          // patient_id généré par le serveur (non devinable) — remplace l'id provisoire local
+          if(row.patient_id){p.patientId=row.patient_id;PROFILS[0].patientId=row.patient_id;}
           SESSION_PATIENT_ID=p.patientId;
           try{localStorage.setItem('dk_session',JSON.stringify({email:SESSION_EMAIL,patientId:p.patientId}));}catch(e){}
           saveProfils();
@@ -3291,9 +3295,9 @@ async function envoyerDossier(email,nomMed,medId){
   // ── ÉTAPE 3 : /api/save → Supabase ──
   var saveOk=false;
   try{
-    var resp=await fetch(SAVE_URL,{
+    var resp=await fetchAPI(SAVE_URL,{
       method:'POST',
-      headers:{'Content-Type':'application/json','x-dokita-key':DOKITA_KEY},
+      headers:{'Content-Type':'application/json'},
       body:JSON.stringify(payload)
     });
     saveOk=resp.status>=200&&resp.status<300;
@@ -5736,6 +5740,8 @@ async function creerFicheMembreFamille(p){
     var row=Array.isArray(data)?data[0]:data;
     if(row&&row.id){
       dbg('Membre famille créé: '+row.id);
+      // patient_id généré par le serveur (non devinable) — remplace l'id provisoire local
+      if(row.patient_id)p.patientId=row.patient_id;
       return row.id;
     }
     dbgWarn('creerFicheMembreFamille — réponse inattendue: '+JSON.stringify(data).slice(0,100));
@@ -6072,10 +6078,9 @@ async function chargerEtabsParType(type,q){
   var el=document.getElementById('rdvEtabListe');
   el.innerHTML='<div style="text-align:center;padding:24px;color:var(--text3);">⏳ Chargement...</div>';
   try{
-    var url=DB_URL+'?table=etablissements&filter=actif=eq.true&filter2=accepte_rdv=eq.true';
-    if(type)url+='&filter3=type=eq.'+encodeURIComponent(type);
-    url+='&order=nom.asc&limit=100';
-    var r=await fetch(url,{headers:{'x-dokita-key':DOKITA_KEY}});
+    var url=DB_URL+'?table=etablissements';
+    if(type)url+='&type='+encodeURIComponent(type);
+    var r=await fetch(url);
     var data=await r.json();
     var rows=Array.isArray(data)?data:(data.data||[]);
     // Filtre recherche côté client
@@ -6487,9 +6492,9 @@ async function ajouterResultatReseau(input, examenId, nomExamen, consultationId)
       // pour le pilote ; masquage d'image = chantier séparé ultérieur.
       // var pCtx=(p.prenom||'')+(p._age?', '+p._age+' ans':'')+(p.sx?', '+(p.sx==='H'?'Homme':'Femme'):'');
       var pCtx=(p._age?p._age+' ans':'')+(p.sx?(p._age?', ':'')+(p.sx==='H'?'Homme':'Femme'):'');
-      var extR=await fetch(EXTRACT_URL,{
+      var extR=await fetchAPI(EXTRACT_URL,{
         method:'POST',
-        headers:{'Content-Type':'application/json','x-dokita-key':DOKITA_KEY},
+        headers:{'Content-Type':'application/json'},
         body:JSON.stringify({
           base64:base64,
           mime_type:file.type,
@@ -6614,9 +6619,7 @@ function ouvrirDocument(id,nom,url,isBase64,mime){
   if(isBase64==='base64'){
     toast('📄 Ouverture... (stockage local)');
     // Pour les docs base64, récupérer depuis Supabase et ouvrir
-    fetchAPI(API_URL+'/documents?action=get&id='+encodeURIComponent(id),{
-      headers:{'x-dokita-key':DOKITA_KEY}
-    }).then(function(r){return r.json();}).then(function(data){
+    fetchAPI(API_URL+'/documents?action=get&id='+encodeURIComponent(id),{}).then(function(r){return r.json();}).then(function(data){
       var rows=Array.isArray(data)?data:(data.data||[]);
       if(!rows.length){toast('Document introuvable');return;}
       var b64=rows[0].contenu_base64||'';
@@ -7193,13 +7196,13 @@ async function choisirOffre(supabaseId,pharmNom,pharmTel,totalFcfa){
           var notifCount=0;
           annules2.forEach(function(a){
             var telPharma=a.pharmacie_tel||a.pharmTel||'';
-            if(!telPharma)return;
+            if(!telPharma||!a.id)return;
+            // Le serveur relit numéro et nom de la pharmacie depuis l'AO (id)
             fetchAPI(API_URL+'/whatsapp?action=notifier_pharmacie',{
               method:'POST',
               body:JSON.stringify({
-                telephone:telPharma,
-                type:'offre_non_retenue',
-                data:{pharmacie:a.pharmacie_nom||''}
+                ao_id:a.id,
+                type:'offre_non_retenue'
               })
             }).catch(function(e){dbgWarn('Notif pharmacie: '+e.message);});
             notifCount++;
@@ -7334,8 +7337,8 @@ async function envoyerAux(s,meds,lat,lon,rayon,cacheIdx){
       body:JSON.stringify({
         pharmacies:insertedPharmacies,
         ordonnance:{medicaments:medsObj},
-        patient:{prenom:PROFILS[SEL]&&PROFILS[SEL].prenom||''},
-        ao_url_base:PHARMA_URL
+        patient:{prenom:PROFILS[SEL]&&PROFILS[SEL].prenom||''}
+        // ao_url_base retiré : le lien est construit côté serveur
       })
     });
     var dWA=await rWA.json();
@@ -7977,9 +7980,7 @@ async function voirOrdonnanceHisto(i){
 
   // Charger examens depuis Supabase et mettre à jour l'ordo bio
   if(s.supabaseId){
-    fetchAPI(API_URL+'/patient?action=examens&consultation_id='+encodeURIComponent(s.supabaseId),{
-      headers:{'x-dokita-key':DOKITA_KEY}
-    }).then(function(r){return r.json();}).then(function(data){
+    fetchAPI(API_URL+'/patient?action=examens&consultation_id='+encodeURIComponent(s.supabaseId),{}).then(function(r){return r.json();}).then(function(data){
       var examens=Array.isArray(data)?data:(data.data||[]);
       if(examens.length){
         var bioEl=document.getElementById('ordBioSection');

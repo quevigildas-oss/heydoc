@@ -222,20 +222,8 @@ function renderForm(){
         medicaments_offre:JSON.stringify(offres)
       });
       renderDejaRepondu();
-      // Notifier le patient via WhatsApp
-      try{
-        if(aoData.patientTel){
-          fetch('/api/whatsapp?action=notifier_patient',{
-            method:'POST',
-            headers:{'Content-Type':'application/json'},
-            body:JSON.stringify({
-              telephone:aoData.patientTel,
-              type:'offre_recue',
-              data:{prenom:aoData.patientPrenom||'',pharmacie:aoData.pharmNom||''}
-            })
-          });
-        }
-      }catch(e){console.warn('Notif WA:',e.message);}
+      // Notification WhatsApp du patient : faite côté serveur (api/pharmacie.js).
+      // L'appel direct à /api/whatsapp?action=notifier_patient (sans JWT) est retiré (2026-12).
     }catch(e){toast('⚠️ Erreur: '+e.message);}
   }
 
@@ -372,24 +360,8 @@ async function confirmerLivraison(){
     });
     renderLivre();
 
-    // Notifier le patient via WhatsApp
-    try{
-      if(aoData.patientTel){
-        fetch('/api/whatsapp?action=notifier_patient',{
-          method:'POST',
-          headers:{'Content-Type':'application/json'},
-          body:JSON.stringify({
-            telephone:aoData.patientTel,
-            type:'medicaments_prets',
-            data:{
-              prenom:     aoData.patientPrenom||'',
-              pharmacie:  aoData.pharmNom||'',
-              code_retrait:aoData.codeRetrait||''
-            }
-          })
-        });
-      }
-    }catch(e){console.warn('Notif WA:',e.message);}
+    // Notification WhatsApp du patient : faite côté serveur (api/pharmacie.js).
+    // L'appel direct à /api/whatsapp?action=notifier_patient (sans JWT) est retiré (2026-12).
 
     // Payout pharmacie déclenché côté serveur (api/pharmacie.js)
     // quand le PATCH statut=livre est reçu — PAYOUT_SECRET reste serveur

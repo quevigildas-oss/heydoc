@@ -119,12 +119,20 @@ def http_delete(url, headers=None, timeout=30):
     except Exception as ex:
         return 0, {"error": str(ex)}, int((time.time()-t0)*1000)
 
+# 2026-12 — /api/db n'est plus un proxy générique (correctif sécurité) : les opérations
+# de test passent en direct par Supabase (SUPABASE_URL + SUPABASE_SERVICE_KEY, secrets CI).
+def sb_headers(extra=None):
+    h = {"apikey": SUPABASE_KEY, "Authorization": f"Bearer {SUPABASE_KEY}", "Content-Type": "application/json"}
+    if extra:
+        h.update(extra)
+    return h
+
 def db_get(table, filters="", limit=10):
-    """GET Supabase via /api/db"""
-    url = f"{API_URL}/db?table={table}&limit={limit}"
+    """GET Supabase direct. filters : conditions PostgREST (ex: "id=eq.xxx")"""
+    url = f"{SUPABASE_URL}/rest/v1/{table}?limit={limit}"
     if filters:
         url += f"&{filters}"
-    status, data, _ = http_get(url, headers={"x-dokita-key": DOKITA_KEY})
+    status, data, _ = http_get(url, headers=sb_headers())
     if isinstance(data, list):
         return data
     return data.get("data", []) if isinstance(data, dict) else []
@@ -403,7 +411,7 @@ def sauvegarder_consultation(resume, profil, disease, force_flou=False):
     }
 
     status, data, ms = http_post(f"{API_URL}/save", body,
-        headers={"x-dokita-key": DOKITA_KEY}, timeout=30)
+        headers={"Authorization": f"Bearer {JWT_PATIENT}"}, timeout=30)
 
     return status, data, ms
 
@@ -425,8 +433,8 @@ def medecin_ouvrir_consultation(consultation_uuid):
             return c, ms
 
     # Fallback : chercher par UUID direct
-    url = f"{API_URL}/db?table=consultations&filter=id=eq.{consultation_uuid}&is_test=eq.true"
-    status2, data2, ms2 = http_get(url, headers={"x-dokita-key": DOKITA_KEY})
+    url = f"{SUPABASE_URL}/rest/v1/consultations?id=eq.{consultation_uuid}&is_test=eq.true"
+    status2, data2, ms2 = http_get(url, headers=sb_headers())
     rows = data2 if isinstance(data2, list) else (data2.get("data") or [])
     return (rows[0] if rows else None), ms + ms2
 
@@ -525,8 +533,7 @@ def sauvegarder_prescription(consultation_uuid, prescription):
         "traitement_prescrit": json.dumps(prescription.get("medicaments", [])),
         "statut": "en_attente"
     }
-    url = f"{API_URL}/db?table=consultations&id={consultation_uuid}"
-    return http_patch(url, body, headers={"x-dokita-key": DOKITA_KEY})
+    return db_patch_direct("consultations", consultation_uuid, body)
 
 def lancer_validation_ia(consultation, prescription, examen_obligatoire=None, profil=None):
     """Lance la validation IA sur la prescription"""
@@ -623,11 +630,9 @@ def creer_ordonnance(consultation_uuid, prescription):
             "statut": "brouillon",
             "is_test": True
         }
-        url = f"{API_URL}/db?table=ordonnances"
-        st, data, ms = http_post(url, body, headers={"x-dokita-key": DOKITA_KEY})
-        if st != 200:
-            print(f"    ⚠️ creer_ordonnance /api/db error: HTTP {st} | {data}")
-        return st, data, ms
+        # /api/db fermé (2026-12) : SUPABASE_URL / SUPABASE_SERVICE_KEY sont requis
+        print("    ⚠️ creer_ordonnance : SUPABASE_URL / SUPABASE_SERVICE_KEY manquants")
+        return 0, {"error": "Supabase non configuré"}, 0
 
     # Insert direct Supabase (plus fiable)
     body = {
@@ -649,27 +654,22 @@ def creer_ordonnance(consultation_uuid, prescription):
 
 def valider_consultation(consultation_uuid):
     """Passe le statut à valide"""
-    url = f"{API_URL}/db?table=consultations&id={consultation_uuid}"
-    return http_patch(url, {"statut": "valide", "validation_ia": "CONFORME"},
-        headers={"x-dokita-key": DOKITA_KEY})
+    return db_patch_direct("consultations", consultation_uuid, {"statut": "valide", "validation_ia": "CONFORME"})
 
 def supprimer_consultation(consultation_uuid):
     """Supprime une consultation test"""
     if NO_CLEANUP:
         return
-    url = f"{API_URL}/db?table=consultations&id={consultation_uuid}"
     # Supprimer examens liés
-    http_delete(f"{API_URL}/db?table=examens&filter=consultation_id=eq.{consultation_uuid}",
-        headers={"x-dokita-key": DOKITA_KEY})
+    http_delete(f"{SUPABASE_URL}/rest/v1/examens?consultation_id=eq.{consultation_uuid}", sb_headers())
     # Supprimer consultation
-    http_delete(url, headers={"x-dokita-key": DOKITA_KEY})
+    db_delete_direct("consultations", consultation_uuid)
 
 def supprimer_ordonnance(ordonnance_uuid):
     """Supprime une ordonnance test (sauf E3)"""
     if NO_CLEANUP:
         return
-    url = f"{API_URL}/db?table=ordonnances&id={ordonnance_uuid}"
-    http_delete(url, headers={"x-dokita-key": DOKITA_KEY})
+    db_delete_direct("ordonnances", ordonnance_uuid)
 
 # ══════════════════════════════════════════════════════════════
 # STOCKAGE RÉSULTATS
@@ -727,7 +727,7 @@ def stocker_resultat(result):
 # ══════════════════════════════════════════════════════════════
 def verifier_consultation_supabase(consultation_uuid, disease):
     """Vérifie que tous les champs sont remplis dans Supabase"""
-    rows = db_get("consultations", f"filter=id=eq.{consultation_uuid}")
+    rows = db_get("consultations", f"id=eq.{consultation_uuid}")
     if not rows:
         return "FAIL", [], ["consultation introuvable en base"], None
 
@@ -1138,13 +1138,22 @@ def tester_securite():
     stocker_resultat({"disease": "SECURITE", "test_type": "securite", "phase": "SEC1",
         "result": result, "explication_ko": f"Attendu 403, reçu {status}" if result=="FAIL" else ""})
 
-    # SEC.2 — DOKITA_KEY invalide
-    print("  [SEC.2] DOKITA_KEY invalide...", end="")
+    # SEC.2 — /api/db ne doit plus exposer les tables sensibles (même avec l'ancienne clé)
+    print("  [SEC.2] /api/db table sensible...", end="")
     status, _, _ = http_get(f"{API_URL}/db?table=consultations&limit=1",
-        headers={"x-dokita-key": "fake-key-invalid"})
-    result = "PASS" if status == 401 else "FAIL"
+        headers={"x-dokita-key": DOKITA_KEY})
+    result = "PASS" if status == 403 else "FAIL"
     print(f" {result} (HTTP {status})")
     stocker_resultat({"disease": "SECURITE", "test_type": "securite", "phase": "SEC2",
+        "result": result, "explication_ko": f"Attendu 403, reçu {status}" if result=="FAIL" else ""})
+
+    # SEC.2b — /api/save sans JWT (ancienne clé seule) → 401
+    print("  [SEC.2b] /api/save sans JWT...", end="")
+    status, _, _ = http_post(f"{API_URL}/save", {"patient_id": PATIENT_ID},
+        headers={"x-dokita-key": DOKITA_KEY})
+    result = "PASS" if status == 401 else "FAIL"
+    print(f" {result} (HTTP {status})")
+    stocker_resultat({"disease": "SECURITE", "test_type": "securite", "phase": "SEC2b",
         "result": result, "explication_ko": f"Attendu 401, reçu {status}" if result=="FAIL" else ""})
 
     # SEC.3 — Token expiré (token bidon)
@@ -1161,8 +1170,8 @@ def tester_securite():
     d_test = DISEASES[0]
     body = {"patient_id": PATIENT_ID, "medecin_id": MEDECIN_UUID,
             "symptomes": "Test doublon", "diagnostic_ia": "Test", "is_test": True}
-    st1, d1, _ = http_post(f"{API_URL}/save", body, headers={"x-dokita-key": DOKITA_KEY})
-    st2, d2, _ = http_post(f"{API_URL}/save", body, headers={"x-dokita-key": DOKITA_KEY})
+    st1, d1, _ = http_post(f"{API_URL}/save", body, headers={"Authorization": f"Bearer {JWT_PATIENT}"})
+    st2, d2, _ = http_post(f"{API_URL}/save", body, headers={"Authorization": f"Bearer {JWT_PATIENT}"})
     id1 = d1.get("consultation_id","")
     id2 = d2.get("consultation_id","")
     result = "PASS" if st1==200 and st2==200 and id1 != id2 else "WARN"
@@ -1175,7 +1184,7 @@ def tester_securite():
 
     # SEC.5 — Body vide /api/save
     print("  [SEC.5] Body vide /api/save...", end="")
-    status, _, _ = http_post(f"{API_URL}/save", {}, headers={"x-dokita-key": DOKITA_KEY})
+    status, _, _ = http_post(f"{API_URL}/save", {}, headers={"Authorization": f"Bearer {JWT_PATIENT}"})
     result = "PASS" if status == 400 else "FAIL"
     print(f" {result} (HTTP {status})")
     stocker_resultat({"disease": "SECURITE", "test_type": "securite", "phase": "SEC5",
@@ -1204,7 +1213,7 @@ def tester_performance():
     for _ in range(5):
         body = {"patient_id": PATIENT_ID, "medecin_id": MEDECIN_UUID,
                 "symptomes": "Perf test", "diagnostic_ia": "Test", "is_test": True}
-        st, data, ms = http_post(f"{API_URL}/save", body, headers={"x-dokita-key": DOKITA_KEY})
+        st, data, ms = http_post(f"{API_URL}/save", body, headers={"Authorization": f"Bearer {JWT_PATIENT}"})
         times_save.append(ms)
         if data.get("uuid"): supprimer_consultation(data["uuid"])
     avg_save = sum(times_save)//len(times_save)

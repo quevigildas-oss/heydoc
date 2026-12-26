@@ -1,5 +1,8 @@
 // ============================================
 // DOKITA ADMIN API — api/admin.js
+// VERSION : V1.5 — 2026-12 : SÉCURITÉ — login (POST action=login) → JWT role 'admin' 8 h ;
+//           le mot de passe n'est plus renvoyé à chaque appel ni stocké côté client.
+//           Facturation : nom de pharmacie relu en base (plus celui saisi dans l'AO).
 // VERSION : V1.4 — 2026-07-04
 // AJOUT   : GET action=facturation&mois=YYYY-MM — facturation partenaires unifiée
 //           (modèle "redevance forfaitaire par acte", décision GQ session 16) :
@@ -21,26 +24,38 @@ const TARIF_ACTE_CONSULTATION_HT = 1000; // FCFA HT par téléconsultation about
 const TARIF_LECTURE_EXAMENS_HT   = 1000; // FCFA HT par consultation avec lecture de résultats
 const COMMISSION_PHARMACIE_PCT   = 5;    // % du total_fcfa des AO livrés du mois
 const TVA_PCT                    = 18;   // TVA CI — en sus des montants HT
-import { createClient } from '@supabase/supabase-js';
+const crypto = require('crypto');
+const supabase = require('./_lib/supabase'); // client service_role (SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY)
+const { signerToken, verifierToken } = require('./_lib/jwt');
 
-const supabase = createClient(
-  process.env.SUPABASE_URL,
-  process.env.SUPABASE_SERVICE_ROLE_KEY
-);
-
-export default async function handler(req, res) {
+module.exports = async function handler(req, res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, x-admin-token');
   if (req.method === 'OPTIONS') return res.status(200).end();
 
-  // Auth — token comparé à la variable d'env (jamais exposée côté client)
-  const token = req.headers['x-admin-token'];
-  if (!token || token !== process.env.ADMIN_PWD) {
-    return res.status(401).json({ error: 'Non autorisé' });
+  const action = req.query.action;
+
+  // Login — mot de passe comparé à la variable d'env, renvoie un JWT admin (8 h)
+  if (req.method === 'POST' && action === 'login') {
+    const pwd = String((req.body && req.body.password) || '');
+    const attendu = String(process.env.ADMIN_PWD || '');
+    const a = crypto.createHash('sha256').update(pwd).digest();
+    const b = crypto.createHash('sha256').update(attendu).digest();
+    if (!attendu || !pwd || !crypto.timingSafeEqual(a, b)) {
+      return res.status(401).json({ error: 'Non autorisé' });
+    }
+    return res.status(200).json({ token: signerToken({ role: 'admin' }, '8h') });
   }
 
-  const action = req.query.action;
+  // Auth — JWT admin (x-admin-token)
+  const token = req.headers['x-admin-token'];
+  try {
+    const decoded = token ? verifierToken(token) : null;
+    if (!decoded || decoded.role !== 'admin') throw new Error('role');
+  } catch (e) {
+    return res.status(401).json({ error: 'Non autorisé' });
+  }
 
   // Route ping — juste vérifier que le token est valide
   if (req.method === 'GET' && action === 'ping') {
@@ -130,11 +145,22 @@ export default async function handler(req, res) {
       .order('livraison_at', { ascending: true })
       .limit(1000);
     if (e1) return res.status(500).json({ error: 'appels_offres: ' + e1.message });
+    // 2026-12 — sécurité : seuls les AO rattachés à une pharmacie connue sont facturés,
+    // et le nom vient de la table de référence (pas du champ libre de l'AO).
+    const aosPh = (aos || []).filter(ao => ao.pharmacie_id);
+    const phIds = [...new Set(aosPh.map(ao => ao.pharmacie_id))];
+    const nomsPh = {};
+    if (phIds.length) {
+      const { data: ets } = await supabase.from('etablissements').select('id, nom').in('id', phIds);
+      (ets || []).forEach(e => { nomsPh[e.id] = e.nom; });
+      const { data: phs } = await supabase.from('pharmacies').select('id, nom').in('id', phIds);
+      (phs || []).forEach(p => { if (!nomsPh[p.id]) nomsPh[p.id] = p.nom; });
+    }
     const phMap = {};
-    (aos || []).forEach(ao => {
-      const k = ao.pharmacie_id || ao.pharmacie_nom || 'inconnu';
-      if (!phMap[k]) phMap[k] = { pharmacie_id: ao.pharmacie_id || null,
-        pharmacie_nom: ao.pharmacie_nom || 'Pharmacie inconnue', nb_ao: 0, total_vendu_fcfa: 0, actes: [] };
+    aosPh.filter(ao => nomsPh[ao.pharmacie_id]).forEach(ao => {
+      const k = ao.pharmacie_id;
+      if (!phMap[k]) phMap[k] = { pharmacie_id: ao.pharmacie_id,
+        pharmacie_nom: nomsPh[ao.pharmacie_id], nb_ao: 0, total_vendu_fcfa: 0, actes: [] };
       const montant = parseFloat(ao.total_fcfa) || 0;
       phMap[k].nb_ao++;
       phMap[k].total_vendu_fcfa += montant;
@@ -288,4 +314,4 @@ export default async function handler(req, res) {
   }
 
   return res.status(404).json({ error: 'Route introuvable' });
-}
+};

@@ -4,5 +4,8 @@
   "dependencies": {
     "@supabase/supabase-js": "^2.39.0",
     "jsonwebtoken": "^9.0.2"
+  },
+  "scripts": {
+    "test": "node --test \"tests/unit/*.test.js\""
   }
 }
