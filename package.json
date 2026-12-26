@@ -4,5 +4,15 @@
   "dependencies": {
     "@supabase/supabase-js": "^2.39.0",
     "jsonwebtoken": "^9.0.2"
+  },
+  "scripts": {
+    "test": "node --test \"tests/unit/*.test.js\"",
+    "test:e2e:api": "node --test \"tests/e2e/api/*.test.js\"",
+    "test:e2e:browser": "playwright test",
+    "test:e2e": "npm run test:e2e:api && npm run test:e2e:browser",
+    "test:all": "npm test && npm run test:e2e"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.66.1"
   }
 }

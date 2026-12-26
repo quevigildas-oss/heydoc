@@ -6,17 +6,26 @@
 //        sampling non par défaut (sans impact ici, mais règle générale du projet).
 // V1.1 — Fix module.exports
 
+// V1.3 — 2026-12 : SÉCURITÉ — clé partagée x-dokita-key (codée en dur dans le front)
+//        remplacée par un JWT valide (patient ou médecin).
+
+const { verifierToken } = require('./_lib/jwt');
+
 const handler = async function(req, res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, x-dokita-key');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
 
   if (req.method === 'OPTIONS') return res.status(200).end();
   if (req.method !== 'POST') return res.status(405).json({ error: 'Method not allowed' });
 
-  const dokitaKey = req.headers['x-dokita-key'];
-  if (dokitaKey !== process.env.DOKITA_SECRET) {
-    return res.status(401).json({ error: 'Unauthorized' });
+  const authHeader = String(req.headers['authorization'] || '');
+  try {
+    if (!authHeader.startsWith('Bearer ')) throw new Error('no token');
+    const user = verifierToken(authHeader.slice(7));
+    if (!user || !['patient', 'medecin'].includes(user.role)) throw new Error('role');
+  } catch (e) {
+    return res.status(401).json({ error: 'Token invalide ou expiré' });
   }
 
   const { base64, mime_type, nom_examen, patient_context } = req.body;

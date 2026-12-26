@@ -154,10 +154,10 @@ function renderForm(){
     var poso=m.poso||m.posologie||'';
     var cond=m.conditionnement||'';
     return '<div style="border:1px solid rgba(255,255,255,.1);border-radius:10px;padding:14px;margin-bottom:12px;">'+
-      '<div style="font-weight:700;font-size:14px;margin-bottom:10px;">'+(i+1)+'. '+nom+(poso?' — '+poso:'')+'</div>'+
+      '<div style="font-weight:700;font-size:14px;margin-bottom:10px;">'+(i+1)+'. '+escHtml(nom)+(poso?' — '+escHtml(poso):'')+'</div>'+
       '<label style="display:flex;align-items:center;gap:10px;font-size:13px;margin-bottom:10px;cursor:pointer;">'+
         '<input type="checkbox" id="dispo_'+i+'" onchange="toggleDispoMed('+i+')" style="width:18px;height:18px;accent-color:#00C896;">'+
-        'Médicament disponible'+(cond?' ('+cond+')':'')+
+        'Médicament disponible'+(cond?' ('+escHtml(cond)+')':'')+
       '</label>'+
       '<div id="prix-fields-'+i+'" style="display:none;">'+
         '<div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:8px;">'+
@@ -222,20 +222,8 @@ function renderForm(){
         medicaments_offre:JSON.stringify(offres)
       });
       renderDejaRepondu();
-      // Notifier le patient via WhatsApp
-      try{
-        if(aoData.patientTel){
-          fetch('/api/whatsapp?action=notifier_patient',{
-            method:'POST',
-            headers:{'Content-Type':'application/json'},
-            body:JSON.stringify({
-              telephone:aoData.patientTel,
-              type:'offre_recue',
-              data:{prenom:aoData.patientPrenom||'',pharmacie:aoData.pharmNom||''}
-            })
-          });
-        }
-      }catch(e){console.warn('Notif WA:',e.message);}
+      // Notification WhatsApp du patient : faite côté serveur (api/pharmacie.js).
+      // L'appel direct à /api/whatsapp?action=notifier_patient (sans JWT) est retiré (2026-12).
     }catch(e){toast('⚠️ Erreur: '+e.message);}
   }
 
@@ -372,24 +360,8 @@ async function confirmerLivraison(){
     });
     renderLivre();
 
-    // Notifier le patient via WhatsApp
-    try{
-      if(aoData.patientTel){
-        fetch('/api/whatsapp?action=notifier_patient',{
-          method:'POST',
-          headers:{'Content-Type':'application/json'},
-          body:JSON.stringify({
-            telephone:aoData.patientTel,
-            type:'medicaments_prets',
-            data:{
-              prenom:     aoData.patientPrenom||'',
-              pharmacie:  aoData.pharmNom||'',
-              code_retrait:aoData.codeRetrait||''
-            }
-          })
-        });
-      }
-    }catch(e){console.warn('Notif WA:',e.message);}
+    // Notification WhatsApp du patient : faite côté serveur (api/pharmacie.js).
+    // L'appel direct à /api/whatsapp?action=notifier_patient (sans JWT) est retiré (2026-12).
 
     // Payout pharmacie déclenché côté serveur (api/pharmacie.js)
     // quand le PATCH statut=livre est reçu — PAYOUT_SECRET reste serveur

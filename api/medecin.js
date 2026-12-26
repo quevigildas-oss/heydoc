@@ -1,5 +1,7 @@
 // api/medecin.js
 // Endpoints médecin — protégés JWT
+// VERSION : V2.7 (2026-12-26) : PATCH action=patient — contrôle de lien sur le PID texte
+//           (relu depuis patients.id) au lieu de l'UUID ; traitements_reguliers autorisé.
 // VERSION : V2.6 (2026-07-10) : POST rdv — anti-doublon : refus (409) si un RDV
 //           'confirme' existe déjà pour la consultation (message : annuler avant de
 //           reprogrammer). Complète le garde-fou côté front DokitaPro V4.34.
@@ -62,6 +64,14 @@
 const supabase = require('./_lib/supabase');
 const authMiddleware = require('./_middleware/auth');
 const { rbacMedecin } = require('./_middleware/rbac');
+const { mesEtablissementIds, filtreProprietaire, appartientAuMedecin } = require('./_lib/rdv');
+
+// Ne garde que les clés autorisées d'un body
+function pick(body, allowed) {
+  const safe = {};
+  allowed.forEach(k => { if (body && body[k] !== undefined) safe[k] = body[k]; });
+  return safe;
+}
 
 module.exports = async function handler(req, res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
@@ -226,9 +236,14 @@ module.exports = async function handler(req, res) {
     if (req.method === 'GET' && action === 'disponibilites') {
       const etabId = req.query.etablissement_id;
       const medId = req.query.medecin_id; // V2.3 — créneaux téléconsultation par médecin
+      // 2026-12 — IDOR : toujours restreint aux créneaux du médecin / de ses établissements
+      const etabIds = await mesEtablissementIds(medecinId);
+      if (medId && medId !== medecinId) return res.status(403).json({ error: 'medecin_id non autorisé' });
+      if (etabId && !etabIds.includes(etabId)) return res.status(403).json({ error: 'Établissement non autorisé' });
       let query = supabase.from('disponibilites').select('*');
       if (etabId) query = query.eq('etablissement_id', etabId);
-      if (medId) query = query.eq('medecin_id', medId);
+      else if (medId) query = query.eq('medecin_id', medecinId);
+      else query = query.or(filtreProprietaire(medecinId, etabIds));
       const aujourd = new Date().toISOString().slice(0, 10);
       const { data, error } = await query
         .gte('date_specifique', aujourd)
@@ -244,9 +259,14 @@ module.exports = async function handler(req, res) {
       const etabId = req.query.etablissement_id;
       const medIdRdv = req.query.medecin_id; // V2.4 — agenda par médecin (refonte §6E)
       const statut = req.query.statut;
+      // 2026-12 — IDOR : toujours restreint aux RDV du médecin / de ses établissements
+      const etabIds = await mesEtablissementIds(medecinId);
+      if (medIdRdv && medIdRdv !== medecinId) return res.status(403).json({ error: 'medecin_id non autorisé' });
+      if (etabId && !etabIds.includes(etabId)) return res.status(403).json({ error: 'Établissement non autorisé' });
       let query = supabase.from('rendez_vous').select('*');
       if (etabId) query = query.eq('etablissement_id', etabId);
-      if (medIdRdv) query = query.eq('medecin_id', medIdRdv);
+      else if (medIdRdv) query = query.eq('medecin_id', medecinId);
+      else query = query.or(filtreProprietaire(medecinId, etabIds));
       if (statut) query = query.eq('statut', statut);
       const { data, error } = await query
         .order('created_at', { ascending: false }).limit(100);
@@ -292,8 +312,15 @@ module.exports = async function handler(req, res) {
       if (!consultId) return res.status(400).json({ error: 'id requis' });
       if (!await checkConsultationOwnership(consultId))
         return res.status(403).json({ error: 'Consultation non autorisée' });
+      // 2026-12 — whitelist (l'update(req.body) brut permettait de réécrire patient_id /
+      // medecin_id et de se rattacher le dossier de n'importe quel patient).
+      // Champs alignés sur updateDossier() de Dokita Pro.
+      const safe = pick(req.body, ['statut','diagnostic_medecin','examens_prescrit','notes',
+        'validation_ia','validation_ia_texte','decision_medecin','score_conformite',
+        'brouillon_json','notif_patient_envoyee','traitement_prescrit']);
+      safe.updated_at = new Date().toISOString();
       const { error } = await supabase
-        .from('consultations').update(req.body).eq('id', consultId);
+        .from('consultations').update(safe).eq('id', consultId).eq('medecin_id', medecinId);
       if (error) return res.status(500).json({ error: error.message });
       return res.status(200).json({ ok: true });
     }
@@ -334,14 +361,20 @@ module.exports = async function handler(req, res) {
 
     // PATCH /api/medecin?action=patient&id=xxx  (enrichissement dossier patient)
     if (req.method === 'PATCH' && action === 'patient') {
+      // id = UUID patients.id. Le lien médecin↔patient se vérifie sur consultations.patient_id,
+      // qui contient le PID texte (PAT-xxx, cf. save.js) : on relit donc le PID du patient
+      // (2026-12 — comparer l'UUID au PID faisait échouer le contrôle à chaque appel).
       const id = req.query.id;
       if (!id) return res.status(400).json({ error: 'id requis' });
-      if (!await checkPatientLink(id))
+      const { data: pat } = await supabase.from('patients').select('id,patient_id')
+        .eq('id', id).limit(1);
+      const pid = pat && pat.length ? pat[0].patient_id : null;
+      if (!pid || !await checkPatientLink(pid))
         return res.status(403).json({ error: 'Non autorisé' });
       // Médecin ne peut enrichir que certains champs cliniques
-      const allowed = ['antecedents','allergies','groupe_sanguin'];
-      const safe = {};
-      allowed.forEach(k => { if (req.body[k] !== undefined) safe[k] = req.body[k]; });
+      // (traitements_reguliers : envoyé par Dokita Pro à la validation d'une ALD)
+      const safe = pick(req.body, ['antecedents','allergies','groupe_sanguin','traitements_reguliers']);
+      if (!Object.keys(safe).length) return res.status(400).json({ error: 'Aucun champ modifiable' });
       const { error } = await supabase.from('patients').update(safe).eq('id', id);
       if (error) return res.status(500).json({ error: error.message });
       return res.status(200).json({ ok: true });
@@ -355,8 +388,12 @@ module.exports = async function handler(req, res) {
       const allowed = ['statut','heure_debut','duree_minutes'];
       const safe = {};
       allowed.forEach(k => { if (req.body[k] !== undefined) safe[k] = req.body[k]; });
-      const { error } = await supabase.from('disponibilites').update(safe).eq('id', id);
+      // 2026-12 — IDOR : uniquement les créneaux du médecin / de ses établissements
+      const etabIds = await mesEtablissementIds(medecinId);
+      const { data: upd, error } = await supabase.from('disponibilites').update(safe)
+        .eq('id', id).or(filtreProprietaire(medecinId, etabIds)).select('id');
       if (error) return res.status(500).json({ error: error.message });
+      if (!upd || !upd.length) return res.status(404).json({ error: 'Créneau introuvable' });
       return res.status(200).json({ ok: true });
     }
 
@@ -388,8 +425,12 @@ module.exports = async function handler(req, res) {
       const allowed = ['statut','creneaux_proposes','date_confirmee','heure_confirmee','note_praticien'];
       const safe = {};
       allowed.forEach(k => { if (req.body[k] !== undefined) safe[k] = req.body[k]; });
-      const { error } = await supabase.from('rendez_vous').update(safe).eq('id', id);
+      // 2026-12 — IDOR : uniquement les RDV du médecin / de ses établissements
+      const etabIds = await mesEtablissementIds(medecinId);
+      const { data: upd, error } = await supabase.from('rendez_vous').update(safe)
+        .eq('id', id).or(filtreProprietaire(medecinId, etabIds)).select('id');
       if (error) return res.status(500).json({ error: error.message });
+      if (!upd || !upd.length) return res.status(404).json({ error: 'RDV introuvable' });
       return res.status(200).json({ ok: true });
     }
 
@@ -432,9 +473,16 @@ module.exports = async function handler(req, res) {
 
     // POST /api/medecin?action=ordonnance
     if (req.method === 'POST' && action === 'ordonnance') {
+      // 2026-12 — la consultation doit appartenir au médecin ; patient_id / medecin_id
+      // sont dérivés côté serveur (jamais du body).
+      const consultId = req.body && req.body.consultation_id;
+      if (!consultId) return res.status(400).json({ error: 'consultation_id requis' });
+      const consult = await checkConsultationOwnership(consultId);
+      if (!consult) return res.status(403).json({ error: 'Consultation non autorisée' });
+      const { id: _i, is_test: _t, created_at: _c, ...rest } = req.body;
       const { data, error } = await supabase
         .from('ordonnances')
-        .insert({ ...req.body, medecin_id: medecinId })
+        .insert({ ...rest, consultation_id: consultId, patient_id: consult.patient_id, medecin_id: medecinId })
         .select('id').single();
       if (error) return res.status(500).json({ error: error.message });
       return res.status(201).json(data);
@@ -442,9 +490,16 @@ module.exports = async function handler(req, res) {
 
     // POST /api/medecin?action=document
     if (req.method === 'POST' && action === 'document') {
+      // 2026-12 — whitelist + le patient doit être lié au médecin
+      const safe = pick(req.body, ['patient_id','nom','type_document','type','valeur','dose',
+        'posologie','note','contenu_base64','mime_type','taille_octets','resultat_ia','extraction_json']);
+      if (!safe.patient_id) return res.status(400).json({ error: 'patient_id requis' });
+      if (!await checkPatientLink(safe.patient_id))
+        return res.status(403).json({ error: 'Patient non associé à ce médecin' });
       const { data, error } = await supabase
         .from('dossier_medical')
-        .insert({ ...req.body, source: 'medecin', visible_medecin: true, statut: 'actif' })
+        .insert({ ...safe, confirme_par: medecinId, confirme_at: new Date().toISOString(),
+                  source: 'medecin', visible_medecin: true, statut: 'actif' })
         .select('id').single();
       if (error) return res.status(500).json({ error: error.message });
       return res.status(201).json(data);
@@ -456,10 +511,13 @@ module.exports = async function handler(req, res) {
       if (!consultId) return res.status(400).json({ error: 'consultation_id requis' });
       const consult = await checkConsultationOwnership(consultId);
       if (!consult) return res.status(403).json({ error: 'Consultation non autorisée' });
+      // 2026-12 — whitelist ; patient_id toujours celui de la consultation possédée
       const body = {
-        ...req.body,
+        ...pick(req.body, ['type_examen','nom','obligatoire','statut','note',
+          'prescrit_par_medecin','date_prescription']),
+        consultation_id: consultId,
         medecin_id: medecinId,
-        patient_id: req.body.patient_id || consult.patient_id
+        patient_id: consult.patient_id
       };
       const { data, error } = await supabase
         .from('examens').insert(body).select('id').single();
@@ -469,7 +527,12 @@ module.exports = async function handler(req, res) {
 
     // POST /api/medecin?action=disponibilite
     if (req.method === 'POST' && action === 'disponibilite') {
-      const body = { ...req.body };
+      // 2026-12 — whitelist ; medecin_id forcé depuis le JWT, établissement vérifié
+      const body = pick(req.body, ['etablissement_id','date_specifique','jour_semaine',
+        'heure_debut','duree_minutes','statut','type_rdv']);
+      body.medecin_id = medecinId;
+      if (body.etablissement_id && !(await mesEtablissementIds(medecinId)).includes(body.etablissement_id))
+        return res.status(403).json({ error: 'Établissement non autorisé' });
       const { data, error } = await supabase
         .from('disponibilites').insert(body).select('id').single();
       if (error) return res.status(500).json({ error: error.message });

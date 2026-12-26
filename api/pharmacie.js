@@ -17,6 +17,7 @@
 //           Accès limité : appels_offres (lecture + PATCH) + stock_pharmacie (lecture + PATCH)
 
 const supabase = require('./_lib/supabase');
+const { sendWhatsApp, messagePatient } = require('./_lib/whatsapp');
 
 module.exports = async function handler(req, res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
@@ -83,18 +84,11 @@ module.exports = async function handler(req, res) {
               .eq('patient_id', aoRow.patient_id).single();
 
             if (patRow?.telephone) {
-              await fetch(
-                (process.env.BASE_URL || 'https://heydoc-mu.vercel.app') + '/api/whatsapp?action=notifier_patient',
-                {
-                  method: 'POST',
-                  headers: { 'Content-Type': 'application/json', 'Authorization': req.headers['authorization'] || '' },
-                  body: JSON.stringify({
-                    telephone: patRow.telephone,
-                    type: 'offre_recue',
-                    data: { prenom: patRow.prenom || '', pharmacie: aoRow.pharmacie_nom || '' }
-                  })
-                }
-              );
+              // 2026-12 — appel direct à la lib (l'ancien fetch HTTP vers /api/whatsapp relayait
+              // un Authorization vide et échouait ; l'action HTTP notifier_patient est supprimée)
+              await sendWhatsApp(patRow.telephone, messagePatient('offre_recue', {
+                prenom: patRow.prenom || '', pharmacie: aoRow.pharmacie_nom || ''
+              }));
             }
           }
         } catch (notifErr) {
