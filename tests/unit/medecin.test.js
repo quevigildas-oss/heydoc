@@ -16,6 +16,12 @@ const supa = fakeSupabase(q => {
     if (id) return { data: id === MA_CONSULT.id ? [MA_CONSULT] : [] };
     if (pid) return { data: pid === MA_CONSULT.patient_id ? [{ id: MA_CONSULT.id }] : [] };
   }
+  // Fiches patients par UUID (PATCH action=patient relit le PID)
+  if (q.table === 'patients' && q.op === 'select' && filtre(q, 'eq', 'id')) {
+    const fiches = { 'uuid-lie': MA_CONSULT.patient_id, 'uuid-autre': AUTRE_PATIENT_ID };
+    const uid = filtre(q, 'eq', 'id');
+    return { data: fiches[uid] ? [{ id: uid, patient_id: fiches[uid] }] : [] };
+  }
   if (q.table === 'etablissements') return { data: filtre(q, 'eq', 'medecin_id') === MEDECIN.id ? [{ id: MON_ETAB }] : [] };
   // update avec filtre de propriété : ne touche que 'rdv-moi' / 'dispo-moi'
   if (q.op === 'update' && ['rendez_vous', 'disponibilites'].includes(q.table)) {
@@ -144,4 +150,46 @@ test('POST disponibilite : medecin_id forcé, établissement d\'autrui → 403',
   assert.equal(res.statusCode, 201);
   const p = nouvelles(n).find(q => q.table === 'disponibilites' && q.op === 'insert').payload;
   assert.equal(p.medecin_id, MEDECIN.id);
+});
+
+// ── PATCH action=patient : lien vérifié sur le PID (relu depuis l'UUID) ──────────
+test('PATCH patient : UUID d\'un patient lié → 200, lien vérifié sur son PID, champs whitelistés', async () => {
+  const n = supa.queries.length;
+  const res = await call(handler, { method: 'PATCH', query: { action: 'patient', id: 'uuid-lie' }, headers: bearer(MEDECIN),
+    body: { antecedents: 'HTA', traitements_reguliers: 'Amlodipine 5mg', allergies: 'Pénicilline',
+      patient_id: AUTRE_PATIENT_ID, nom: 'Pirate', telephone: '+2250000', email: 'x@y.z' } });
+  assert.equal(res.statusCode, 200);
+  const q = nouvelles(n);
+  const lien = q.find(x => x.table === 'consultations' && x.op === 'select');
+  assert.equal(filtre(lien, 'eq', 'patient_id'), MA_CONSULT.patient_id, 'lien vérifié sur le PID, pas l\'UUID');
+  assert.equal(filtre(lien, 'eq', 'medecin_id'), MEDECIN.id);
+  const upd = q.find(x => x.table === 'patients' && x.op === 'update');
+  assert.deepEqual(upd.payload, { antecedents: 'HTA', traitements_reguliers: 'Amlodipine 5mg', allergies: 'Pénicilline' });
+  assert.equal(filtre(upd, 'eq', 'id'), 'uuid-lie');
+});
+
+test('PATCH patient : patient existant mais non lié au médecin → 403, aucun update', async () => {
+  const n = supa.queries.length;
+  const res = await call(handler, { method: 'PATCH', query: { action: 'patient', id: 'uuid-autre' }, headers: bearer(MEDECIN),
+    body: { allergies: 'Aucune' } });
+  assert.equal(res.statusCode, 403);
+  assert.ok(!nouvelles(n).some(x => x.op === 'update'));
+});
+
+test('PATCH patient : UUID inconnu → 403 ; PID passé comme id → 403 (pas de contournement)', async () => {
+  for (const id of ['uuid-inconnu', MA_CONSULT.patient_id]) {
+    const n = supa.queries.length;
+    const res = await call(handler, { method: 'PATCH', query: { action: 'patient', id }, headers: bearer(MEDECIN),
+      body: { allergies: 'Aucune' } });
+    assert.equal(res.statusCode, 403, id);
+    assert.ok(!nouvelles(n).some(x => x.op === 'update'), id);
+  }
+});
+
+test('PATCH patient : aucun champ autorisé → 400 ; id manquant → 400', async () => {
+  let res = await call(handler, { method: 'PATCH', query: { action: 'patient', id: 'uuid-lie' }, headers: bearer(MEDECIN),
+    body: { nom: 'Pirate' } });
+  assert.equal(res.statusCode, 400);
+  res = await call(handler, { method: 'PATCH', query: { action: 'patient' }, headers: bearer(MEDECIN), body: { allergies: 'x' } });
+  assert.equal(res.statusCode, 400);
 });

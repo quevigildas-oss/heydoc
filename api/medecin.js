@@ -1,5 +1,7 @@
 // api/medecin.js
 // Endpoints médecin — protégés JWT
+// VERSION : V2.7 (2026-12-26) : PATCH action=patient — contrôle de lien sur le PID texte
+//           (relu depuis patients.id) au lieu de l'UUID ; traitements_reguliers autorisé.
 // VERSION : V2.6 (2026-07-10) : POST rdv — anti-doublon : refus (409) si un RDV
 //           'confirme' existe déjà pour la consultation (message : annuler avant de
 //           reprogrammer). Complète le garde-fou côté front DokitaPro V4.34.
@@ -359,14 +361,20 @@ module.exports = async function handler(req, res) {
 
     // PATCH /api/medecin?action=patient&id=xxx  (enrichissement dossier patient)
     if (req.method === 'PATCH' && action === 'patient') {
+      // id = UUID patients.id. Le lien médecin↔patient se vérifie sur consultations.patient_id,
+      // qui contient le PID texte (PAT-xxx, cf. save.js) : on relit donc le PID du patient
+      // (2026-12 — comparer l'UUID au PID faisait échouer le contrôle à chaque appel).
       const id = req.query.id;
       if (!id) return res.status(400).json({ error: 'id requis' });
-      if (!await checkPatientLink(id))
+      const { data: pat } = await supabase.from('patients').select('id,patient_id')
+        .eq('id', id).limit(1);
+      const pid = pat && pat.length ? pat[0].patient_id : null;
+      if (!pid || !await checkPatientLink(pid))
         return res.status(403).json({ error: 'Non autorisé' });
       // Médecin ne peut enrichir que certains champs cliniques
-      const allowed = ['antecedents','allergies','groupe_sanguin'];
-      const safe = {};
-      allowed.forEach(k => { if (req.body[k] !== undefined) safe[k] = req.body[k]; });
+      // (traitements_reguliers : envoyé par Dokita Pro à la validation d'une ALD)
+      const safe = pick(req.body, ['antecedents','allergies','groupe_sanguin','traitements_reguliers']);
+      if (!Object.keys(safe).length) return res.status(400).json({ error: 'Aucun champ modifiable' });
       const { error } = await supabase.from('patients').update(safe).eq('id', id);
       if (error) return res.status(500).json({ error: error.message });
       return res.status(200).json({ ok: true });
